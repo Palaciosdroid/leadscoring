@@ -26,12 +26,16 @@ from batch.scorer import LISTS
 logger = logging.getLogger(__name__)
 
 
-async def _resolve_hubspot_contact(contact_id: str, email: str, phone: str) -> str | None:
-    """Numeric HubSpot id from the webhook's contact_id, email or phone."""
-    if contact_id and str(contact_id).isdigit():
-        return str(contact_id)
-    lookup_email = email or (contact_id if "@" in str(contact_id or "") else "")
-    return await get_contact_id(email=lookup_email or None, phone=phone or None)
+def _lookup_keys(contact_id: str, email: str, phone: str) -> tuple[str, str]:
+    """Email and phone to resolve the HubSpot contact by.
+
+    A numeric contact_id is never used as a HubSpot id: in the Customer.io
+    webhook it falls back to data.customer_id / identifiers.id, which are
+    Customer.io identifiers and may be purely numeric. Patching that id would
+    flag an unrelated HubSpot contact.
+    """
+    lookup_email = email or (str(contact_id) if "@" in str(contact_id or "") else "")
+    return lookup_email, phone or ""
 
 
 async def handle_unsubscribe(
@@ -60,7 +64,15 @@ async def handle_unsubscribe(
 
     # Step 1: Durable dialer block on the HubSpot contact
     try:
-        hs_id = await _resolve_hubspot_contact(contact_id, email, phone)
+        lookup_email, lookup_phone = _lookup_keys(contact_id, email, phone)
+        if not lookup_email and not lookup_phone:
+            logger.warning(
+                "unsubscribe_handler: no email or phone for contact_id=%s — dialer flag not set", contact_id,
+            )
+            results["errors"].append("HubSpot flag: no email or phone to resolve the contact")
+            hs_id = None
+        else:
+            hs_id = await get_contact_id(email=lookup_email or None, phone=lookup_phone or None)
         if hs_id:
             flagged = await update_contact_properties(hs_id, {"lead_dialer_removed": "true"})
             results["dialer_removed_flag"] = flagged

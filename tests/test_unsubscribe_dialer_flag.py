@@ -36,10 +36,24 @@ async def test_email_contact_gets_flag(get_id, update, lists, aircall):
 @patch(H + "remove_from_lists", new_callable=AsyncMock, return_value=True)
 @patch(H + "update_contact_properties", new_callable=AsyncMock, return_value=True)
 @patch(H + "get_contact_id", new_callable=AsyncMock)
-async def test_numeric_contact_id_needs_no_lookup(get_id, update, *_):
+async def test_numeric_cio_id_without_email_or_phone_sets_no_flag(get_id, update, *_):
+    # contact_id may be a numeric Customer.io identifier, never a HubSpot id.
     res = await handle_unsubscribe(contact_id="987", email="")
     get_id.assert_not_awaited()
-    update.assert_awaited_once_with("987", {"lead_dialer_removed": "true"})
+    update.assert_not_awaited()
+    assert res["dialer_removed_flag"] is False
+    assert any("no email or phone" in e for e in res["errors"])
+
+
+@pytest.mark.asyncio
+@patch(H + "remove_from_power_dialer", new_callable=AsyncMock, return_value=True)
+@patch(H + "remove_from_lists", new_callable=AsyncMock, return_value=True)
+@patch(H + "update_contact_properties", new_callable=AsyncMock, return_value=True)
+@patch(H + "get_contact_id", new_callable=AsyncMock, return_value="555")
+async def test_numeric_cio_id_with_email_resolves_by_email(get_id, update, *_):
+    res = await handle_unsubscribe(contact_id="987", email="a@b.ch")
+    get_id.assert_awaited_once_with(email="a@b.ch", phone=None)
+    update.assert_awaited_once_with("555", {"lead_dialer_removed": "true"})
     assert res["dialer_removed_flag"] is True
 
 
