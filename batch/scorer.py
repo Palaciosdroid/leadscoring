@@ -11,6 +11,7 @@ Called by APScheduler in main.py.
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -649,6 +650,21 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
     three calls each). The skipped count goes into the batch report.
     """
     from integrations.aircall import add_to_power_dialer, AircallAuthError
+    from integrations.hubspot import (
+        ExcludedPhonesUnavailable, fetch_excluded_phone_digits, is_phone_blocked,
+    )
+
+    # Number-level block list read FRESH at push time, not at batch start: a call
+    # made while the batch was scoring has paused the lead by now (REVIEW 07.12. H2,
+    # race batch vs call poller). If it cannot be read completely, every push
+    # falls back to a live per-number check here, so the reason (blocked vs.
+    # unreadable) lands in the report instead of "rejected" / AIRCALL DOWN.
+    excluded_digits: set[str] | None
+    try:
+        excluded_digits = await fetch_excluded_phone_digits() if aircall_queue else set()
+    except ExcludedPhonesUnavailable as e:
+        logger.warning("Batch: block list unreadable (%s) — per-number check for each push", e)
+        excluded_digits = None
 
     pushed = 0
     for idx, item in enumerate(aircall_queue):
@@ -658,6 +674,25 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
                     _stats.aircall_window_skipped += 1
                     logger.debug(
                         "Batch: outside call window for %s — skip push this run",
+                        item["email"],
+                    )
+                    continue
+                digits = re.sub(r"\D", "", item["phone"])
+                blocked: bool | None
+                if excluded_digits is not None:
+                    blocked = digits in excluded_digits or digits[-9:] in excluded_digits
+                else:
+                    blocked = await is_phone_blocked(item["phone"])
+                if blocked is None:
+                    _stats.aircall_blocklist_unreadable += 1
+                    logger.warning(
+                        "Batch: block state of %s unreadable — not pushing (fail closed)", item["email"],
+                    )
+                    continue
+                if blocked:
+                    _stats.aircall_blocked_skipped += 1
+                    logger.info(
+                        "Batch: number of %s blocked (paused/removed/DNC on a contact) — skip push",
                         item["email"],
                     )
                     continue
@@ -675,6 +710,9 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
                     interest_category=item["funnel"],
                     lead_tier=item["lead_tier"],
                     list_key=item["list_key"],
+                    # Already checked above (list or live): pass the list so the push
+                    # does not repeat a live HubSpot lookup per lead.
+                    excluded_digits=excluded_digits if excluded_digits is not None else set(),
                 )
                 if result is not None:
                     pushed += 1

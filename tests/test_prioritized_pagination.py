@@ -12,6 +12,9 @@ import pytest
 import integrations.hubspot as hs
 from batch import call_poller
 
+# Exercises the real fetch_excluded_phone_digits with a fake client (see conftest).
+pytestmark = pytest.mark.real_block_list
+
 
 # ---------------------------------------------------------------- fakes
 

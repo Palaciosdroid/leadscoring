@@ -59,6 +59,10 @@ async def handle_unsubscribe(
         "dialer_removed_flag": False,
         "removed_from_lists": False,
         "removed_from_aircall": False,
+        # True when a HubSpot contact exists but the durable block could not be
+        # written (or step 1 raised). The webhook answers non-2xx then, so
+        # Customer.io retries the event (up to 7 days) instead of dropping it.
+        "flag_failed": False,
         "errors": [],
     }
 
@@ -79,12 +83,14 @@ async def handle_unsubscribe(
             if flagged:
                 logger.info("unsubscribe_handler: set lead_dialer_removed on %s (%s)", hs_id, email)
             else:
+                results["flag_failed"] = True
                 logger.warning("unsubscribe_handler: could not set lead_dialer_removed on %s (%s)", hs_id, email)
         else:
             logger.info("unsubscribe_handler: %s not in HubSpot — no dialer flag needed", email)
     except Exception as e:
         logger.error("unsubscribe_handler: dialer flag failed for %s: %s", email, e)
         results["errors"].append(f"HubSpot flag: {str(e)}")
+        results["flag_failed"] = True
 
     # Step 2: Remove from HubSpot lists
     try:

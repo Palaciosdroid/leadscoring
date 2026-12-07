@@ -215,6 +215,7 @@ async def add_to_power_dialer(
     interest_category: str | None = None,
     lead_tier: str = "",
     list_key: str = "",
+    excluded_digits: set[str] | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
     """
@@ -223,9 +224,14 @@ async def add_to_power_dialer(
     list_key: key from LISTS dict (e.g. 'hc-fresh', 'eignungscheck').
               Used as primary tag on the Aircall contact so Kevin can
               filter by list in the Power Dialer.
+    excluded_digits: number-level block list from fetch_excluded_phone_digits
+              (batch passes it once per run). When None, the number is checked
+              live against HubSpot right before the push.
 
     lead must contain: phone, firstname, lastname, email
-    Returns None if not qualified (cold/disqualified and not fresh).
+    Returns None if not qualified (cold/disqualified and not fresh) or if the
+    number is blocked (paused / removed / DNC on ANY contact carrying it), or
+    the block state could not be read (fail closed).
     """
     if not AIRCALL_API_ID or not AIRCALL_API_TOKEN:
         raise EnvironmentError("AIRCALL_API_ID and AIRCALL_API_TOKEN must be set")
@@ -249,6 +255,28 @@ async def add_to_power_dialer(
     # Use the cleaned E.164 number everywhere downstream (contact upsert + dialer push),
     # never the raw value — Aircall rejects malformed numbers (e.g. '+41', '...FN').
     lead = {**lead, "phone": phone}
+
+    # Number-level block check at the single push choke point (REVIEW 07.12. H2):
+    # every path into the dialer (batch, realtime/WhatsApp webhooks, CIO custom
+    # batch, /score) passes here. A pause / removal / DNC on ANY contact that
+    # carries this number keeps it out — the CSV already filters per number,
+    # the push did not (15 of 141 numbers in campaign 8332768 were blocked).
+    if excluded_digits is not None:
+        digits = re.sub(r"\D", "", phone)
+        blocked: bool | None = digits in excluded_digits or digits[-9:] in excluded_digits
+    else:
+        from integrations.hubspot import is_phone_blocked
+        blocked = await is_phone_blocked(phone)
+    if blocked is None:
+        logger.warning(
+            "Aircall: block state unreadable for %s — not pushing (fail closed)", lead.get("email"),
+        )
+        return None
+    if blocked:
+        logger.info(
+            "Aircall: number of %s is blocked (paused/removed/DNC) — not pushing", lead.get("email"),
+        )
+        return None
 
     # Use pre-built card from scorer if provided (V1: includes Kauf, Naechstes Produkt, Hook).
     # Fall back to _build_call_info header if no card was passed.

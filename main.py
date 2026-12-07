@@ -41,6 +41,7 @@ from integrations.hubspot import (
     upsert_contact_score,
     get_latest_call_for_contact,
     get_prioritized_contacts,
+    ExcludedPhonesUnavailable,
     fetch_excluded_phone_digits,
     find_contact_by_zoom_meeting,
     find_contact_by_phone,
@@ -513,6 +514,16 @@ async def _handle_cio_reporting_webhook(body: dict[str, Any]) -> ScoreResponse:
             phone=phone,
         )
         logger.info("CIO webhook: unsubscribe handling complete: %s", unsub_results)
+
+        # The durable block did not land on an existing HubSpot contact: answer
+        # non-2xx so Customer.io retries the event (reporting webhooks retry
+        # failed deliveries for up to 7 days). Re-processing is idempotent.
+        # Before this, every outcome got a 200 and a failed flag was lost.
+        if unsub_results.get("flag_failed"):
+            raise HTTPException(
+                status_code=503,
+                detail="Unsubscribe block not written to HubSpot — retry later",
+            )
 
         # Return response indicating the unsubscribe was processed
         return ScoreResponse(
@@ -1055,7 +1066,18 @@ async def booking_confirmed_webhook(
         "lead_funnel_source": f"whatsapp_{source}",
     })
     logger.info("Booking confirmed: HubSpot updated contact %s → call_booked=true, tier=1_hot (ok=%s)", contact_id, ok)
-    return {"status": "ok", "found": True, "contact_id": contact_id, "hubspot_updated": ok}
+
+    # A booked lead must leave Kevin's live dialer queue now, not at the next
+    # batch run (REVIEW 07.12. M5). Best-effort: the batch removes it later too.
+    dialer_removed = False
+    try:
+        dialer_removed = bool(await remove_from_power_dialer(phone))
+    except Exception as e:
+        logger.warning("Booking confirmed: Aircall removal failed for %s: %s", phone, e)
+    return {
+        "status": "ok", "found": True, "contact_id": contact_id,
+        "hubspot_updated": ok, "dialer_removed": dialer_removed,
+    }
 
 
 @app.post("/webhook/hubspot/call")
@@ -1249,7 +1271,15 @@ async def dialer_export_csv(
     if not DIALER_EXPORT_KEY or key != DIALER_EXPORT_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing key")
     contacts = await get_prioritized_contacts(limit=min(max(limit, 1), 1000))
-    excluded_digits = await fetch_excluded_phone_digits()
+    try:
+        excluded_digits = await fetch_excluded_phone_digits()
+    except ExcludedPhonesUnavailable as e:
+        # Never hand Kevin a CSV filtered against a partial block list.
+        logger.error("dialer_export_csv: block list unreadable — refusing export: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Sperrliste aus HubSpot gerade nicht lesbar, bitte in ein paar Minuten erneut laden",
+        )
     csv_text = _build_dialer_csv(contacts, excluded_digits=excluded_digits)
     fname = f"power-dialer-{datetime.now(timezone.utc).date()}.csv"
     return Response(

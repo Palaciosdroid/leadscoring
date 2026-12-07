@@ -244,6 +244,8 @@ class BatchRunStats:
     aircall_removed: int = 0          # hard-excluded leads pulled from the live dialer queue this run
     aircall_window_skipped: int = 0   # queued leads not pushed because outside the 9-20 call window
     aircall_auth_skipped: int = 0     # leads not tried because Aircall rejected the key (401/403)
+    aircall_blocked_skipped: int = 0  # queued leads not pushed: number paused/removed/DNC on some contact
+    aircall_blocklist_unreadable: int = 0  # queued leads not pushed: block state unreadable (fail closed)
     notes_written: int = 0
     # Post-batch verification: actual dialer count from Aircall API
     # -1 = not checked, 0+ = real count. Gap detected when pushed>0 but count==0.
@@ -264,7 +266,10 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
     # "Down" only when leads were actually eligible for pushing. The 08:00
     # batch runs before the 9-20 call window, so every queued lead is window-
     # skipped by design — that must not fire a false AIRCALL DOWN alarm.
-    aircall_attempted = stats.aircall_queued - stats.aircall_window_skipped
+    aircall_attempted = (
+        stats.aircall_queued - stats.aircall_window_skipped
+        - stats.aircall_blocked_skipped - stats.aircall_blocklist_unreadable
+    )
     aircall_down = aircall_attempted > 0 and stats.aircall_pushed == 0
 
     # SCORING DEAD: the run produced no scored contact at all. Own criterion on
@@ -307,7 +312,10 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
         f"*Leads:* {stats.leads_fetched} fetched → {stats.leads_processed} processed",
         f"*HubSpot:* {stats.hs_updates_ok} updated",
         f"*Aircall:* {stats.aircall_pushed} pushed, {stats.aircall_rejected} rejected, {removed_str} → {dialer_str}"
-        + (f" ({stats.aircall_window_skipped} außerhalb Call-Window)" if stats.aircall_window_skipped else ""),
+        + (f" ({stats.aircall_window_skipped} außerhalb Call-Window)" if stats.aircall_window_skipped else "")
+        + (f" ({stats.aircall_blocked_skipped} gesperrt)" if stats.aircall_blocked_skipped else "")
+        + (f" ({stats.aircall_blocklist_unreadable} nicht gepusht: Sperrliste nicht lesbar)"
+           if stats.aircall_blocklist_unreadable else ""),
         f"*Skipped:* {stats.skipped_cold} cold, {stats.skipped_dnc} DNC",
         f"*Decays:* {stats.decay_count} Tier-Downgrades",
     ]
