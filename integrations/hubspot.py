@@ -590,6 +590,80 @@ async def get_prioritized_contacts(
     return [*_safe(h), *_safe(w), *_safe(c)]
 
 
+class ExcludedPhonesUnavailable(RuntimeError):
+    """The number-level block list could not be read completely from HubSpot.
+
+    Raised instead of returning a partial set: a partial block list silently
+    lets blocked numbers through to Kevin (REVIEW 07.12. M5).
+    """
+
+
+def _phone_record_excluded(props: dict[str, Any], now: datetime) -> bool:
+    """True when a contact record blocks its phone number: removed, DNC or active pause."""
+    if (
+        str(props.get("lead_dialer_removed") or "").lower() == "true"
+        or str(props.get("lead_phone_dnc") or "").lower() == "true"
+    ):
+        return True
+    pause_raw = (props.get("lead_pause_until") or "").strip()
+    if pause_raw:
+        try:
+            return now < datetime.fromisoformat(pause_raw.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            return False
+    return False
+
+
+async def is_phone_blocked(phone: str, *, timeout: float = 10.0) -> bool | None:
+    """NUMBER-level block check for a single phone, right before a dialer push.
+
+    Looks up every contact carrying the number (phone OR mobilephone, matched on
+    the last 9 digits like fetch_excluded_phone_digits) and returns True if ANY
+    of them is removed, phone-DNC or inside an active pause. Returns False when
+    no contact blocks it (including a brand-new number), and None when HubSpot
+    could not be read — callers must treat None as blocked (fail closed).
+    """
+    if not ACCESS_TOKEN:
+        return False
+    import re as _re
+
+    digits = _re.sub(r"\D", "", phone or "")
+    if not digits:
+        return False
+    token = "*" + (digits[-9:] if len(digits) >= 9 else digits)
+    props_wanted = ["phone", "mobilephone", "lead_pause_until", "lead_dialer_removed", "lead_phone_dnc"]
+    body = {
+        "filterGroups": [
+            {"filters": [{"propertyName": "phone", "operator": "CONTAINS_TOKEN", "value": token}]},
+            {"filters": [{"propertyName": "mobilephone", "operator": "CONTAINS_TOKEN", "value": token}]},
+        ],
+        "properties": props_wanted,
+        "limit": 100,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(
+                f"{HUBSPOT_BASE}/crm/v3/objects/contacts/search", headers=_headers(), json=body,
+            )
+    except httpx.HTTPError as e:
+        logger.warning("is_phone_blocked: HubSpot search error for ...%s: %s", digits[-4:], e)
+        return None
+    if r.status_code != 200:
+        logger.warning("is_phone_blocked: HubSpot search %s for ...%s", r.status_code, digits[-4:])
+        return None
+    now = datetime.now(tz=timezone.utc)
+    suffix = digits[-9:] if len(digits) >= 9 else digits
+    for c in r.json().get("results", []):
+        p = c.get("properties", {}) or {}
+        # CONTAINS_TOKEN can over-match; confirm the record really carries the number.
+        carries = any(
+            _re.sub(r"\D", "", p.get(f) or "").endswith(suffix) for f in ("phone", "mobilephone")
+        )
+        if carries and _phone_record_excluded(p, now):
+            return True
+    return False
+
+
 async def fetch_excluded_phone_digits(*, timeout: float = 30.0) -> set[str]:
     """
     Digit-strings (full + last-9 suffix) of every phone whose contact is paused,
@@ -599,9 +673,13 @@ async def fetch_excluded_phone_digits(*, timeout: float = 30.0) -> set[str]:
     number in different formats (verified leak 07.07 — one contact paused, its
     duplicate not, so the number re-entered Kevin's CSV). A pause on ANY contact
     must block the NUMBER, not just that contact record.
+
+    Raises ExcludedPhonesUnavailable when a page cannot be read after one retry:
+    a partial set would silently let blocked numbers through.
     """
     if not ACCESS_TOKEN:
         return set()
+    import asyncio
     import re as _re
 
     now = datetime.now(tz=timezone.utc)
@@ -625,27 +703,27 @@ async def fetch_excluded_phone_digits(*, timeout: float = 30.0) -> set[str]:
             }
             if after:
                 body["after"] = after
-            r = await client.post(
-                f"{HUBSPOT_BASE}/crm/v3/objects/contacts/search", headers=_headers(), json=body,
-            )
-            if r.status_code != 200:
-                logger.warning("fetch_excluded_phone_digits failed: %s %s", r.status_code, r.text[:150])
-                break
+            r = None
+            for attempt in range(2):
+                r = await client.post(
+                    f"{HUBSPOT_BASE}/crm/v3/objects/contacts/search", headers=_headers(), json=body,
+                )
+                if r.status_code == 200:
+                    break
+                logger.warning(
+                    "fetch_excluded_phone_digits: page failed (%s, attempt %d): %s",
+                    r.status_code, attempt + 1, r.text[:150],
+                )
+                await asyncio.sleep(2)
+            if r is None or r.status_code != 200:
+                raise ExcludedPhonesUnavailable(
+                    f"HubSpot search failed ({getattr(r, 'status_code', '?')}) after "
+                    f"{len(digits)} digits — block list incomplete"
+                )
             j = r.json()
             for c in j.get("results", []):
                 p = c.get("properties", {})
-                excluded = (
-                    str(p.get("lead_dialer_removed") or "").lower() == "true"
-                    or str(p.get("lead_phone_dnc") or "").lower() == "true"
-                )
-                if not excluded:
-                    pause_raw = (p.get("lead_pause_until") or "").strip()
-                    if pause_raw:
-                        try:
-                            excluded = now < datetime.fromisoformat(pause_raw.replace("Z", "+00:00"))
-                        except (ValueError, AttributeError):
-                            pass
-                if excluded:
+                if _phone_record_excluded(p, now):
                     for field in ("phone", "mobilephone"):
                         d = _re.sub(r"\D", "", p.get(field) or "")
                         if d:

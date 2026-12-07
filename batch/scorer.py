@@ -11,6 +11,7 @@ Called by APScheduler in main.py.
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -649,6 +650,18 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
     three calls each). The skipped count goes into the batch report.
     """
     from integrations.aircall import add_to_power_dialer, AircallAuthError
+    from integrations.hubspot import ExcludedPhonesUnavailable, fetch_excluded_phone_digits
+
+    # Number-level block list read FRESH at push time, not at batch start: a call
+    # made while the batch was scoring has paused the lead by now (REVIEW 07.12. H2,
+    # race batch vs call poller). If it cannot be read completely, every push
+    # falls back to a live per-number check inside add_to_power_dialer.
+    excluded_digits: set[str] | None
+    try:
+        excluded_digits = await fetch_excluded_phone_digits() if aircall_queue else set()
+    except ExcludedPhonesUnavailable as e:
+        logger.warning("Batch: block list unreadable (%s) — per-number check for each push", e)
+        excluded_digits = None
 
     pushed = 0
     for idx, item in enumerate(aircall_queue):
@@ -661,6 +674,15 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
                         item["email"],
                     )
                     continue
+                if excluded_digits:
+                    digits = re.sub(r"\D", "", item["phone"])
+                    if digits in excluded_digits or digits[-9:] in excluded_digits:
+                        _stats.aircall_blocked_skipped += 1
+                        logger.info(
+                            "Batch: number of %s blocked (paused/removed/DNC on a contact) — skip push",
+                            item["email"],
+                        )
+                        continue
                 lead_dict = {
                     "phone": item["phone"],
                     "firstname": item["firstname"],
@@ -675,6 +697,7 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
                     interest_category=item["funnel"],
                     lead_tier=item["lead_tier"],
                     list_key=item["list_key"],
+                    excluded_digits=excluded_digits,
                 )
                 if result is not None:
                     pushed += 1

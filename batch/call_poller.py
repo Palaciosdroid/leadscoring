@@ -58,7 +58,7 @@ _LIFECYCLE_PROPS = [
 
 async def record_call_outcome(
     contact_id: str, outcome: str, now: datetime, phone: str = ""
-) -> None:
+) -> bool:
     """SINGLE writer for call outcomes — used by the 5-min poller AND the
     HubSpot call webhook (main.py), so both paths apply identical rules:
 
@@ -71,12 +71,25 @@ async def record_call_outcome(
          batch, and the webhook path never wrote a pause at all.)
 
     Runs for EVERY disposition. Best-effort: logs and returns on any error.
+    Returns True when the lifecycle state was written, False otherwise (no
+    contact, unreadable props, or an error) so the poller can retry the call.
     """
     if not contact_id:
-        return
+        return False
     outcome_class = classify_outcome(outcome)
     try:
         props = await get_contact_properties(contact_id, _LIFECYCLE_PROPS + ["phone"])
+        if not props:
+            # get_contact_properties returns {} on any non-200 (e.g. 429). A
+            # successful read always carries hs_object_id, so {} means "unknown
+            # state", NOT "clean state". Writing here would reset
+            # lead_dialer_removed to false and clear an active pause — wiping
+            # unsubscribe / wrong-number / pause blocks (REVIEW 07.12. H1).
+            logger.error(
+                "call_poller: could not read lifecycle props for %s — skipping write "
+                "(outcome=%s), call stays unprocessed for a retry", contact_id, outcome,
+            )
+            return False
         state = state_from_props(props)
         new_state = apply_call_outcome(state, outcome_class, now)
 
@@ -111,8 +124,10 @@ async def record_call_outcome(
                         "call_poller: immediate removal failed for %s: %s",
                         target_phone, rm_err,
                     )
+        return True
     except Exception as e:
         logger.error("call_poller: lifecycle persist failed for %s: %s", contact_id, e)
+        return False
 
 
 # Backwards-compatible alias (poller-internal name before the webhook shared it)
@@ -142,18 +157,25 @@ async def run_call_polling(since_minutes: int = 10) -> None:
     from integrations.hubspot import get_disposition_map
     disposition_map = await get_disposition_map()
     now = datetime.now(timezone.utc)
+    lifecycle_failed: set[str] = set()
     for c in new_calls:
         outcome = disposition_map.get(c.get("hs_call_disposition", ""), "Unknown")
-        await record_call_outcome(
+        written = await record_call_outcome(
             c.get("contact_id", ""), outcome, now, phone=c.get("contact_phone", "")
         )
+        if not written and c.get("contact_id"):
+            lifecycle_failed.add(c["call_id"])
 
     # Split: Anschläge (no Slack) vs Meetings (connected → send Slack)
     connected_calls = [c for c in new_calls if c.get("hs_call_disposition") in CONNECTED_DISPOSITIONS]
     anschlaege      = [c for c in new_calls if c.get("hs_call_disposition") not in CONNECTED_DISPOSITIONS]
 
-    # Silently dedup Anschläge — they count in the EOD report but get no individual Slack card
+    # Silently dedup Anschläge — they count in the EOD report but get no individual Slack card.
+    # An Anschlag whose lifecycle write failed stays unmarked, so the next poll
+    # (the 10-min window overlaps the 5-min cycle) retries it once.
     for c in anschlaege:
+        if c["call_id"] in lifecycle_failed:
+            continue
         _mark_call_processed(c["call_id"])
     if anschlaege:
         logger.info("call_poller: %d Anschlag/-schläge (no Slack): %s", len(anschlaege),
