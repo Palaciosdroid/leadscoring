@@ -217,21 +217,85 @@ async def test_batch_push_skips_blocked_number_and_counts_it():
     mock_add.assert_not_awaited()
 
 
+QUEUE_ITEM = {"phone": "+41791234567", "firstname": "A", "lastname": "B", "email": "a@x.ch",
+              "aircall_card": "", "score": 80, "funnel": "hypnose", "lead_tier": "1_hot",
+              "list_key": "hc-warm", "tier_label": "Hot"}
+
+
 @pytest.mark.asyncio
-async def test_batch_push_falls_back_to_live_check_when_list_unreadable():
+@pytest.mark.parametrize("live_state,blocked,unreadable,added", [
+    (None, 0, 1, False),    # block state unreadable -> fail closed, own counter (review B3)
+    (True, 1, 0, False),    # blocked live -> blocked counter
+    (False, 0, 0, True),    # clean -> pushed, no second live lookup inside the push
+])
+async def test_batch_push_live_check_when_list_unreadable(live_state, blocked, unreadable, added):
     from batch.scorer import _push_aircall_queue
     from integrations.slack import BatchRunStats
 
     stats = BatchRunStats()
-    queue = [{"phone": "+41791234567", "firstname": "A", "lastname": "B", "email": "a@x.ch",
-              "aircall_card": "", "score": 80, "funnel": "hypnose", "lead_tier": "1_hot",
-              "list_key": "hc-warm", "tier_label": "Hot"}]
     with patch("integrations.hubspot.fetch_excluded_phone_digits", new_callable=AsyncMock,
                side_effect=hs.ExcludedPhonesUnavailable("x")), \
+         patch("integrations.hubspot.is_phone_blocked", new_callable=AsyncMock, return_value=live_state), \
          patch("batch.scorer.is_within_call_window", return_value=True), \
-         patch("integrations.aircall.add_to_power_dialer", new_callable=AsyncMock, return_value=None) as mock_add:
-        await _push_aircall_queue(queue, NOW, stats)
-    assert mock_add.call_args.kwargs["excluded_digits"] is None   # live check inside the push
+         patch("integrations.aircall.add_to_power_dialer", new_callable=AsyncMock,
+               return_value={"status": "added"}) as mock_add:
+        await _push_aircall_queue([dict(QUEUE_ITEM)], NOW, stats)
+    assert stats.aircall_blocked_skipped == blocked
+    assert stats.aircall_blocklist_unreadable == unreadable
+    assert stats.aircall_rejected == 0                       # never "rejected" for a block
+    assert (mock_add.await_count == 1) is added
+    if added:
+        assert mock_add.call_args.kwargs["excluded_digits"] == set()
+
+
+def test_unreadable_block_list_does_not_raise_aircall_down():
+    from integrations.slack import BatchRunStats, _build_batch_report_message
+
+    stats = BatchRunStats(aircall_queued=5, aircall_pushed=0, aircall_blocklist_unreadable=5)
+    body = _build_batch_report_message(stats)["blocks"][1]["text"]["text"]
+    assert "AIRCALL DOWN" not in body
+    assert "Sperrliste nicht lesbar" in body
+
+
+@pytest.mark.asyncio
+async def test_is_phone_blocked_matches_formatted_number_via_calculated_field():
+    """Review B1: HubSpot tokenizes '+41 79 123 45 67'; the calculated digit field must carry the match."""
+    future = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    payload = {"results": [{"properties": {
+        "phone": "+41 79 123 45 67 fn",                        # raw: spaces + note, no plain suffix match
+        "hs_searchable_calculated_phone_number": "791234567",  # HubSpot's digit-only national form
+        "lead_pause_until": future}}]}
+    client = _Client([_resp(200, payload)])
+    sent = {}
+
+    async def _post(*a, **kw):
+        sent.update(kw.get("json") or {})
+        return _resp(200, payload)
+
+    client.post = _post
+    with patch.object(hs, "ACCESS_TOKEN", "t"), \
+         patch("integrations.hubspot.httpx.AsyncClient", return_value=client):
+        assert await hs.is_phone_blocked("+41791234567") is True
+    calc = [g["filters"][0] for g in sent["filterGroups"]
+            if g["filters"][0]["propertyName"].startswith("hs_searchable_calculated")]
+    assert len(calc) == 2 and all(f["operator"] == "IN" for f in calc)
+    assert "791234567" in calc[0]["values"] and "41791234567" in calc[0]["values"]
+
+
+@pytest.mark.asyncio
+async def test_excluded_list_network_error_becomes_unavailable():
+    """Review B2: a timeout must not escape raw (would abort the whole batch push / CSV 500)."""
+    import httpx
+
+    class _Boom(_Client):
+        async def post(self, *a, **kw):
+            raise httpx.ConnectTimeout("timeout")
+
+    with patch.object(hs, "ACCESS_TOKEN", "t"), \
+         patch("asyncio.sleep", new_callable=AsyncMock), \
+         patch("integrations.hubspot.httpx.AsyncClient", return_value=_Boom([])):
+        with pytest.raises(hs.ExcludedPhonesUnavailable):
+            await hs.fetch_excluded_phone_digits()
 
 
 # ── M5: endpoints ────────────────────────────────────────────────────────────

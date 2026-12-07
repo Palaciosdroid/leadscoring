@@ -617,11 +617,17 @@ def _phone_record_excluded(props: dict[str, Any], now: datetime) -> bool:
 async def is_phone_blocked(phone: str, *, timeout: float = 10.0) -> bool | None:
     """NUMBER-level block check for a single phone, right before a dialer push.
 
-    Looks up every contact carrying the number (phone OR mobilephone, matched on
-    the last 9 digits like fetch_excluded_phone_digits) and returns True if ANY
-    of them is removed, phone-DNC or inside an active pause. Returns False when
-    no contact blocks it (including a brand-new number), and None when HubSpot
+    Looks up every contact carrying the number and returns True if ANY of them
+    is removed, phone-DNC or inside an active pause. Returns False when no
+    contact blocks it (including a brand-new number), and None when HubSpot
     could not be read — callers must treat None as blocked (fail closed).
+
+    HubSpot tokenizes phone values at spaces, so a suffix search on the raw
+    `phone` field misses formatted numbers ("+41 79 123 45 67": 1 of 20 found,
+    measured 07.12.2026). The match therefore runs on HubSpot's digit-only
+    `hs_searchable_calculated_*` fields (20 of 20; 149 of 150 formatted blocked
+    contacts incl. raw fallback) with every plausible national form of the
+    number, plus a raw-field suffix search for records without a calculated value.
     """
     if not ACCESS_TOKEN:
         return False
@@ -630,10 +636,18 @@ async def is_phone_blocked(phone: str, *, timeout: float = 10.0) -> bool | None:
     digits = _re.sub(r"\D", "", phone or "")
     if not digits:
         return False
+    # Calculated fields hold the number without country code ("791234567") or,
+    # for "0041 …" input, with it ("41791234567"). Strip 1-3 country-code digits.
+    candidates = sorted({digits} | {digits[k:] for k in (1, 2, 3) if len(digits) - k >= 6})
     token = "*" + (digits[-9:] if len(digits) >= 9 else digits)
-    props_wanted = ["phone", "mobilephone", "lead_pause_until", "lead_dialer_removed", "lead_phone_dnc"]
+    props_wanted = [
+        "phone", "mobilephone", "hs_searchable_calculated_phone_number",
+        "hs_searchable_calculated_mobile_number", "lead_pause_until", "lead_dialer_removed", "lead_phone_dnc",
+    ]
     body = {
         "filterGroups": [
+            {"filters": [{"propertyName": "hs_searchable_calculated_phone_number", "operator": "IN", "values": candidates}]},
+            {"filters": [{"propertyName": "hs_searchable_calculated_mobile_number", "operator": "IN", "values": candidates}]},
             {"filters": [{"propertyName": "phone", "operator": "CONTAINS_TOKEN", "value": token}]},
             {"filters": [{"propertyName": "mobilephone", "operator": "CONTAINS_TOKEN", "value": token}]},
         ],
@@ -655,9 +669,12 @@ async def is_phone_blocked(phone: str, *, timeout: float = 10.0) -> bool | None:
     suffix = digits[-9:] if len(digits) >= 9 else digits
     for c in r.json().get("results", []):
         p = c.get("properties", {}) or {}
-        # CONTAINS_TOKEN can over-match; confirm the record really carries the number.
+        # Wildcards / candidates can over-match; confirm the record really carries the number.
         carries = any(
             _re.sub(r"\D", "", p.get(f) or "").endswith(suffix) for f in ("phone", "mobilephone")
+        ) or any(
+            (p.get(f) or "") in candidates
+            for f in ("hs_searchable_calculated_phone_number", "hs_searchable_calculated_mobile_number")
         )
         if carries and _phone_record_excluded(p, now):
             return True
@@ -704,20 +721,31 @@ async def fetch_excluded_phone_digits(*, timeout: float = 30.0) -> set[str]:
             if after:
                 body["after"] = after
             r = None
+            last_error = "?"
             for attempt in range(2):
-                r = await client.post(
-                    f"{HUBSPOT_BASE}/crm/v3/objects/contacts/search", headers=_headers(), json=body,
-                )
-                if r.status_code == 200:
-                    break
-                logger.warning(
-                    "fetch_excluded_phone_digits: page failed (%s, attempt %d): %s",
-                    r.status_code, attempt + 1, r.text[:150],
-                )
+                try:
+                    r = await client.post(
+                        f"{HUBSPOT_BASE}/crm/v3/objects/contacts/search", headers=_headers(), json=body,
+                    )
+                except httpx.HTTPError as e:
+                    # Timeouts / dropped connections count as a failed page, same as non-200.
+                    r = None
+                    last_error = type(e).__name__
+                    logger.warning(
+                        "fetch_excluded_phone_digits: page failed (%s, attempt %d)", last_error, attempt + 1,
+                    )
+                else:
+                    if r.status_code == 200:
+                        break
+                    last_error = str(r.status_code)
+                    logger.warning(
+                        "fetch_excluded_phone_digits: page failed (%s, attempt %d): %s",
+                        r.status_code, attempt + 1, r.text[:150],
+                    )
                 await asyncio.sleep(2)
             if r is None or r.status_code != 200:
                 raise ExcludedPhonesUnavailable(
-                    f"HubSpot search failed ({getattr(r, 'status_code', '?')}) after "
+                    f"HubSpot search failed ({last_error}) after "
                     f"{len(digits)} digits — block list incomplete"
                 )
             j = r.json()
