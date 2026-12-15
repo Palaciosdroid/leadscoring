@@ -255,6 +255,9 @@ def main():
             f"🔴 Aircall-Kanal tot: {ac['error']} — keine neuen Kontakte, keine Score-Karten, "
             "keine Queue-Befüllung, und hart ausgeschlossene Leads bleiben in Kevins Dialer anrufbar"
         )
+    elif ac["queue"] == 0 and os.environ.get("AIRCALL_DIALER_PUSH_ENABLED", "").strip().lower() not in ("1", "true", "on", "yes"):
+        # Auto-push switched off (15.12.2026, Sandro): an empty queue is expected.
+        flags.append("ℹ️ Aircall erreichbar, Dialer-Queue leer: Auto-Push ist aus (Schalter AIRCALL_DIALER_PUSH_ENABLED)")
     elif ac["queue"] == 0:
         flags.append("🔴 Aircall erreichbar, aber Kevins Dialer-Queue ist LEER (0 Nummern)")
     else:

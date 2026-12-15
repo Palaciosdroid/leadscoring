@@ -649,10 +649,16 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
     walking the rest of the queue only repeats the same 403 (23.09.2026: 958 leads,
     three calls each). The skipped count goes into the batch report.
     """
-    from integrations.aircall import add_to_power_dialer, AircallAuthError
+    from integrations.aircall import add_to_power_dialer, AircallAuthError, dialer_push_enabled
     from integrations.hubspot import (
         ExcludedPhonesUnavailable, fetch_excluded_phone_digits, is_phone_blocked,
     )
+
+    # Auto-push switch (off since 15.12.2026, Sandro): cards are still written,
+    # numbers are not loaded. Counted apart from "rejected" so the report does not
+    # raise AIRCALL DOWN for a deliberate switch.
+    push_on = dialer_push_enabled()
+    _stats.aircall_push_disabled = not push_on
 
     # Number-level block list read FRESH at push time, not at batch start: a call
     # made while the batch was scoring has paused the lead by now (REVIEW 07.12. H2,
@@ -720,6 +726,8 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
                         "Batch: pushed %s to Aircall [%s] score=%.0f tier=%s",
                         item["email"], item["list_key"], item["score"], item["tier_label"],
                     )
+                elif not push_on:
+                    _stats.aircall_push_off_skipped += 1
                 else:
                     _stats.aircall_rejected += 1
                     logger.warning(

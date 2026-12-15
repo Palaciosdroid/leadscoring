@@ -239,6 +239,8 @@ class BatchRunStats:
     hs_error_samples: list[str] = field(default_factory=list)   # first 2 error msgs
     aircall_pushed: int = 0
     aircall_rejected: int = 0
+    aircall_push_disabled: bool = False  # AIRCALL_DIALER_PUSH_ENABLED off: cards written, dialer not loaded
+    aircall_push_off_skipped: int = 0    # queued leads not loaded because the switch is off
     aircall_queued: int = 0           # leads queued for the Aircall push this run
     aircall_push_error_sample: str | None = None  # first push failure reason (e.g. 404)
     aircall_removed: int = 0          # hard-excluded leads pulled from the live dialer queue this run
@@ -270,7 +272,8 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
         stats.aircall_queued - stats.aircall_window_skipped
         - stats.aircall_blocked_skipped - stats.aircall_blocklist_unreadable
     )
-    aircall_down = aircall_attempted > 0 and stats.aircall_pushed == 0
+    # A deliberate switch-off (15.12.2026) is not an outage.
+    aircall_down = aircall_attempted > 0 and stats.aircall_pushed == 0 and not stats.aircall_push_disabled
 
     # SCORING DEAD: the run produced no scored contact at all. Own criterion on
     # purpose — during the 18.-26.07 outage the batch died in Step 1 and reported
@@ -314,6 +317,8 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
         f"*Aircall:* {stats.aircall_pushed} pushed, {stats.aircall_rejected} rejected, {removed_str} → {dialer_str}"
         + (f" ({stats.aircall_window_skipped} außerhalb Call-Window)" if stats.aircall_window_skipped else "")
         + (f" ({stats.aircall_blocked_skipped} gesperrt)" if stats.aircall_blocked_skipped else "")
+        + (f" · Push aus (Schalter AIRCALL_DIALER_PUSH_ENABLED), {stats.aircall_push_off_skipped} Karten ohne Dialer"
+           if stats.aircall_push_disabled else "")
         + (f" ({stats.aircall_blocklist_unreadable} nicht gepusht: Sperrliste nicht lesbar)"
            if stats.aircall_blocklist_unreadable else ""),
         f"*Skipped:* {stats.skipped_cold} cold, {stats.skipped_dnc} DNC",

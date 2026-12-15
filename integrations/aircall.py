@@ -243,11 +243,9 @@ async def add_to_power_dialer(
     Returns None if not qualified (cold/disqualified and not fresh) or if the
     number is blocked (paused / removed / DNC on ANY contact carrying it), or
     the block state could not be read (fail closed).
-    Returns None without any Aircall call while dialer_push_enabled() is False.
+    While dialer_push_enabled() is False the contact and its card are still
+    written, but the number is not loaded into the dialer and None is returned.
     """
-    if not dialer_push_enabled():
-        logger.info("Aircall: dialer auto-push is off — not pushing %s", lead.get("email"))
-        return None
     if not AIRCALL_API_ID or not AIRCALL_API_TOKEN:
         raise EnvironmentError("AIRCALL_API_ID and AIRCALL_API_TOKEN must be set")
     if not AIRCALL_CLOSER_USER_ID:
@@ -326,7 +324,11 @@ async def add_to_power_dialer(
             if contact_id and call_info:
                 await _write_contact_note(client, contact_id, call_info, lead.get("email", ""))
 
-            # Step 3: Push phone number into Closer's dialer campaign
+            # Step 3: Push phone number into Closer's dialer campaign — only when
+            # the auto-push switch is on (off since 15.12.2026, Sandro).
+            if not dialer_push_enabled():
+                logger.debug("Aircall: dialer auto-push is off — card written, not loading %s", lead.get("email"))
+                return None
             return await _push_to_dialer_campaign(client, lead)
         except httpx.HTTPStatusError as e:
             if e.response is not None and e.response.status_code in (401, 403):
