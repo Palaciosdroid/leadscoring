@@ -272,8 +272,12 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
         stats.aircall_queued - stats.aircall_window_skipped
         - stats.aircall_blocked_skipped - stats.aircall_blocklist_unreadable
     )
-    # A deliberate switch-off (15.12.2026) is not an outage.
-    aircall_down = aircall_attempted > 0 and stats.aircall_pushed == 0 and not stats.aircall_push_disabled
+    # A deliberate switch-off (15.12.2026) is not an outage, but a real Aircall
+    # error (dead key, 5xx) still is: cards are written even while the switch is off.
+    aircall_down = (
+        aircall_attempted > 0 and stats.aircall_pushed == 0
+        and (not stats.aircall_push_disabled or stats.aircall_push_error_sample is not None)
+    )
 
     # SCORING DEAD: the run produced no scored contact at all. Own criterion on
     # purpose — during the 18.-26.07 outage the batch died in Step 1 and reported

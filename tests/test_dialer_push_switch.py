@@ -80,6 +80,17 @@ def test_report_switch_off_is_no_aircall_down():
 
 
 @pytest.mark.dialer_push_default
+def test_report_switch_off_with_real_aircall_error_still_alarms():
+    # Dead key while the switch is off: cards fail, that must stay loud (18.07. pattern).
+    stats = BatchRunStats(leads_fetched=100, leads_processed=100, hs_updates_ok=100,
+                          aircall_queued=50, aircall_pushed=0, aircall_push_disabled=True,
+                          aircall_push_error_sample="403 Forbidden /v1/contacts", aircall_auth_skipped=49)
+    body = _build_batch_report_message(stats)["blocks"][1]["text"]["text"]
+    assert "AIRCALL DOWN" in body
+    assert "403" in body
+
+
+@pytest.mark.dialer_push_default
 @pytest.mark.parametrize("value", ["0", "false", "", "off", "nein"])
 def test_only_explicit_on_enables(monkeypatch, value):
     monkeypatch.setenv("AIRCALL_DIALER_PUSH_ENABLED", value)
