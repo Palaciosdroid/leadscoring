@@ -206,6 +206,17 @@ def _build_call_info(
     return header
 
 
+def dialer_push_enabled() -> bool:
+    """Auto-push into Kevin's Power Dialer. OFF unless AIRCALL_DIALER_PUSH_ENABLED is on.
+
+    Sandro 15.12.2026: "schalte den power dialer aus ... das automatische
+    reinladen der leads bei kevin in aircall". Kevin dialled 0 numbers from the
+    last four campaigns (30.11.-14.12.). Removal from the dialer stays active.
+    Read at call time so a Railway variable switches it back on without a deploy.
+    """
+    return os.environ.get("AIRCALL_DIALER_PUSH_ENABLED", "").strip().lower() in ("1", "true", "on", "yes")
+
+
 async def add_to_power_dialer(
     lead: dict[str, Any],
     *,
@@ -232,7 +243,11 @@ async def add_to_power_dialer(
     Returns None if not qualified (cold/disqualified and not fresh) or if the
     number is blocked (paused / removed / DNC on ANY contact carrying it), or
     the block state could not be read (fail closed).
+    Returns None without any Aircall call while dialer_push_enabled() is False.
     """
+    if not dialer_push_enabled():
+        logger.info("Aircall: dialer auto-push is off — not pushing %s", lead.get("email"))
+        return None
     if not AIRCALL_API_ID or not AIRCALL_API_TOKEN:
         raise EnvironmentError("AIRCALL_API_ID and AIRCALL_API_TOKEN must be set")
     if not AIRCALL_CLOSER_USER_ID:
