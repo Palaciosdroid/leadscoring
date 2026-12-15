@@ -16,6 +16,18 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_block_list: use the real HubSpot block-list functions (no default stub)",
     )
+    config.addinivalue_line(
+        "markers", "dialer_push_default: keep the production default of AIRCALL_DIALER_PUSH_ENABLED",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _dialer_push_on(request, monkeypatch):
+    # Production default is OFF (Sandro 15.12.2026). The existing push tests
+    # exercise the push path itself, so they run with the switch on.
+    if not request.node.get_closest_marker("dialer_push_default"):
+        monkeypatch.setenv("AIRCALL_DIALER_PUSH_ENABLED", "1")
+    yield
 
 
 @pytest.fixture(autouse=True)
