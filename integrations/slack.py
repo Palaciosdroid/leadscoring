@@ -243,6 +243,8 @@ class BatchRunStats:
     aircall_push_off_skipped: int = 0    # queued leads not loaded because the switch is off
     aircall_queued: int = 0           # leads queued for the Aircall push this run
     aircall_push_error_sample: str | None = None  # first push failure reason (e.g. 404)
+    aircall_push_errors: int = 0      # leads whose Aircall write raised this run
+    aircall_auth_failed: bool = False  # Aircall rejected the key (401/403)
     aircall_removed: int = 0          # hard-excluded leads pulled from the live dialer queue this run
     aircall_window_skipped: int = 0   # queued leads not pushed because outside the 9-20 call window
     aircall_auth_skipped: int = 0     # leads not tried because Aircall rejected the key (401/403)
@@ -273,10 +275,17 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
         - stats.aircall_blocked_skipped - stats.aircall_blocklist_unreadable
     )
     # A deliberate switch-off (15.12.2026) is not an outage, but a real Aircall
-    # error (dead key, 5xx) still is: cards are written even while the switch is off.
+    # failure still is: cards are written even while the switch is off. Single
+    # errors (one 429 after all retries) are normal at ~950 writes per run, so
+    # only a rejected key or a mass failure (>= 3 and >= 20 %) counts then.
+    card_writes_failing = (
+        stats.aircall_auth_failed or stats.aircall_auth_skipped > 0
+        or (stats.aircall_push_errors >= 3
+            and stats.aircall_push_errors * 5 >= aircall_attempted)
+    )
     aircall_down = (
         aircall_attempted > 0 and stats.aircall_pushed == 0
-        and (not stats.aircall_push_disabled or stats.aircall_push_error_sample is not None)
+        and (not stats.aircall_push_disabled or card_writes_failing)
     )
 
     # SCORING DEAD: the run produced no scored contact at all. Own criterion on
@@ -322,6 +331,7 @@ def _build_batch_report_message(stats: BatchRunStats) -> dict[str, Any]:
         + (f" ({stats.aircall_window_skipped} außerhalb Call-Window)" if stats.aircall_window_skipped else "")
         + (f" ({stats.aircall_blocked_skipped} gesperrt)" if stats.aircall_blocked_skipped else "")
         + (f" · Push aus (Schalter AIRCALL_DIALER_PUSH_ENABLED), {stats.aircall_push_off_skipped} Karten ohne Dialer"
+           + (f" ({stats.aircall_push_errors} Kartenfehler)" if stats.aircall_push_errors else "")
            if stats.aircall_push_disabled else "")
         + (f" ({stats.aircall_blocklist_unreadable} nicht gepusht: Sperrliste nicht lesbar)"
            if stats.aircall_blocklist_unreadable else ""),

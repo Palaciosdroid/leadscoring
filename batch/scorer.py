@@ -737,6 +737,7 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
                     )
         except AircallAuthError as e:
             _stats.aircall_auth_skipped = len(aircall_queue) - idx - 1
+            _stats.aircall_auth_failed = True
             if _stats.aircall_push_error_sample is None:
                 _stats.aircall_push_error_sample = str(e)[:200]
             logger.error(
@@ -746,6 +747,7 @@ async def _push_aircall_queue(aircall_queue: list[dict], now_utc: datetime, _sta
             break
         except Exception as e:
             logger.error("Batch: Aircall push failed for %s: %s", item["email"], e)
+            _stats.aircall_push_errors += 1
             if _stats.aircall_push_error_sample is None:
                 _stats.aircall_push_error_sample = str(e)[:200]
     return pushed
