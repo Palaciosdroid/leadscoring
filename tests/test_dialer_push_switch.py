@@ -102,3 +102,29 @@ def test_only_explicit_on_enables(monkeypatch, value):
 def test_explicit_on_enables(monkeypatch, value):
     monkeypatch.setenv("AIRCALL_DIALER_PUSH_ENABLED", value)
     assert aircall.dialer_push_enabled() is True
+
+
+def _off_stats(**kw):
+    return BatchRunStats(leads_processed=100, hs_updates_ok=100, aircall_queued=950,
+                         aircall_push_disabled=True, **kw)
+
+
+def test_report_switch_off_single_429_is_no_aircall_down():
+    body = _build_batch_report_message(_off_stats(
+        aircall_push_off_skipped=949, aircall_push_errors=1,
+        aircall_push_error_sample="429 Too Many Requests /v1/contacts"))["blocks"][1]["text"]["text"]
+    assert "AIRCALL DOWN" not in body
+    assert "1 Kartenfehler" in body
+
+
+def test_report_switch_off_rejected_key_on_last_lead_still_alarms():
+    body = _build_batch_report_message(_off_stats(
+        aircall_push_off_skipped=949, aircall_auth_failed=True,
+        aircall_push_error_sample="403 Forbidden /v1/contacts"))["blocks"][1]["text"]["text"]
+    assert "AIRCALL DOWN" in body
+
+
+def test_report_switch_off_mass_failure_still_alarms():
+    body = _build_batch_report_message(_off_stats(
+        aircall_push_errors=950, aircall_push_error_sample="503 /v1/contacts"))["blocks"][1]["text"]["text"]
+    assert "AIRCALL DOWN" in body
